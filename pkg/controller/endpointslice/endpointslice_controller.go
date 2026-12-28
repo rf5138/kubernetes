@@ -142,11 +142,23 @@ func NewController(ctx context.Context, podInformer coreinformers.PodInformer,
 	c.servicesSynced = serviceInformer.Informer().HasSynced
 
 	_, _ = podInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { c.onPodUpdate(nil, obj) },
-		UpdateFunc: c.onPodUpdate,
-		DeleteFunc: func(obj interface{}) { c.onPodUpdate(obj, nil) },
+		AddFunc: func(obj interface{}) {
+			c.updatePodLabelPairCounts(nil, obj)
+			c.onPodUpdate(nil, obj)
+		},
+		UpdateFunc: func(old, cur interface{}) {
+			c.updatePodLabelPairCounts(old, cur)
+			c.onPodUpdate(old, cur)
+		},
+		DeleteFunc: func(obj interface{}) {
+			c.updatePodLabelPairCounts(obj, nil)
+			c.onPodUpdate(obj, nil)
+		},
 	}, cache.HandlerOptions{Logger: &logger})
 	c.podLister = podInformer.Lister()
+	c.podIndexer = podInformer.Informer().GetIndexer()
+	_ = c.podIndexer.AddIndexers(cache.Indexers{podLabelPairIndex: podLabelPairIndexFunc})
+	c.podLabelPairs.counts = map[string]int{}
 	c.podsSynced = podInformer.Informer().HasSynced
 
 	c.nodeLister = nodeInformer.Lister()
@@ -161,6 +173,8 @@ func NewController(ctx context.Context, podInformer coreinformers.PodInformer,
 	}, cache.HandlerOptions{Logger: &logger})
 
 	c.endpointSliceLister = endpointSliceInformer.Lister()
+	c.endpointSliceIndexer = endpointSliceInformer.Informer().GetIndexer()
+	_ = c.endpointSliceIndexer.AddIndexers(cache.Indexers{endpointSliceServiceIndex: endpointSliceServiceIndexFunc})
 	c.endpointSlicesSynced = endpointSliceInformer.Informer().HasSynced
 	c.endpointSliceTracker = endpointsliceutil.NewEndpointSliceTracker()
 
@@ -215,6 +229,10 @@ type Controller struct {
 	// podLister is able to list/get pods and is populated by the
 	// shared informer passed to NewController
 	podLister corelisters.PodLister
+	// podIndexer is the pod informer's indexer, used for the label pair index.
+	podIndexer cache.Indexer
+	// podLabelPairs counts pods per label pair; it only picks which index bucket to read.
+	podLabelPairs podLabelPairCounts
 	// podsSynced returns true if the pod shared informer has been synced at least once.
 	// Added as a member to the struct to allow injection for testing.
 	podsSynced cache.InformerSynced
@@ -222,6 +240,8 @@ type Controller struct {
 	// endpointSliceLister is able to list/get endpoint slices and is populated by the
 	// shared informer passed to NewController
 	endpointSliceLister discoverylisters.EndpointSliceLister
+	// endpointSliceIndexer is the endpoint slice informer's indexer, used for the service name index.
+	endpointSliceIndexer cache.Indexer
 	// endpointSlicesSynced returns true if the endpoint slice shared informer has been synced at least once.
 	// Added as a member to the struct to allow injection for testing.
 	endpointSlicesSynced cache.InformerSynced
@@ -414,7 +434,7 @@ func (c *Controller) syncService(logger klog.Logger, key string) error {
 	logger.V(5).Info("About to update endpoint slices for service", "key", key)
 
 	podLabelSelector := labels.Set(service.Spec.Selector).AsSelectorPreValidated()
-	pods, err := c.podLister.Pods(service.Namespace).List(podLabelSelector)
+	pods, err := c.podsForSelector(service.Namespace, service.Spec.Selector, podLabelSelector)
 	if err != nil {
 		// Since we're getting stuff from a local cache, it is basically
 		// impossible to get this error.
@@ -423,11 +443,7 @@ func (c *Controller) syncService(logger klog.Logger, key string) error {
 		return err
 	}
 
-	esLabelSelector := labels.Set(map[string]string{
-		discovery.LabelServiceName: service.Name,
-		discovery.LabelManagedBy:   c.reconciler.GetControllerName(),
-	}).AsSelectorPreValidated()
-	endpointSlices, err := c.endpointSliceLister.EndpointSlices(service.Namespace).List(esLabelSelector)
+	endpointSlices, err := c.endpointSlicesForService(service.Namespace, service.Name)
 
 	if err != nil {
 		// Since we're getting stuff from a local cache, it is basically
@@ -707,4 +723,127 @@ func isNodeReady(node *v1.Node) bool {
 		}
 	}
 	return false
+}
+
+const podLabelPairIndex = "endpointslice-label-pair"
+
+// podLabelPairIndexFunc returns one key per pod label, as "namespace/key=value".
+func podLabelPairIndexFunc(obj interface{}) ([]string, error) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(pod.Labels))
+	for k, v := range pod.Labels {
+		keys = append(keys, podLabelPairKey(pod.Namespace, k, v))
+	}
+	return keys, nil
+}
+
+func podLabelPairKey(namespace, k, v string) string {
+	return namespace + "/" + k + "=" + v
+}
+
+// podLabelPairCounts counts the pods per "namespace/key=value", so a lookup can pick the smallest bucket.
+type podLabelPairCounts struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (p *podLabelPairCounts) add(pod *v1.Pod, delta int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, v := range pod.Labels {
+		key := podLabelPairKey(pod.Namespace, k, v)
+		if p.counts[key]+delta <= 0 {
+			delete(p.counts, key)
+		} else {
+			p.counts[key] += delta
+		}
+	}
+}
+
+func (p *podLabelPairCounts) get(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.counts[key]
+}
+
+func (c *Controller) updatePodLabelPairCounts(oldObj, newObj interface{}) {
+	if oldPod, ok := tombstoneOrPod(oldObj); ok {
+		c.podLabelPairs.add(oldPod, -1)
+	}
+	if newPod, ok := tombstoneOrPod(newObj); ok {
+		c.podLabelPairs.add(newPod, 1)
+	}
+}
+
+func tombstoneOrPod(obj interface{}) (*v1.Pod, bool) {
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
+	pod, ok := obj.(*v1.Pod)
+	return pod, ok
+}
+
+// podsForSelector returns the pods in the namespace that match the selector.
+// It reads the index bucket of the rarest selector label, then applies the full selector.
+func (c *Controller) podsForSelector(namespace string, selector map[string]string, full labels.Selector) ([]*v1.Pod, error) {
+	if len(selector) == 0 || c.podIndexer == nil {
+		return c.podLister.Pods(namespace).List(full)
+	}
+	bestKey, bestCount := "", -1
+	for k, v := range selector {
+		key := podLabelPairKey(namespace, k, v)
+		if n := c.podLabelPairs.get(key); bestCount < 0 || n < bestCount {
+			bestKey, bestCount = key, n
+		}
+	}
+	objs, err := c.podIndexer.ByIndex(podLabelPairIndex, bestKey)
+	if err != nil {
+		return c.podLister.Pods(namespace).List(full)
+	}
+	pods := make([]*v1.Pod, 0, len(objs))
+	for _, obj := range objs {
+		if pod, ok := obj.(*v1.Pod); ok && full.Matches(labels.Set(pod.Labels)) {
+			pods = append(pods, pod)
+		}
+	}
+	return pods, nil
+}
+
+const endpointSliceServiceIndex = "endpointslice-service-name"
+
+// endpointSliceServiceIndexFunc returns "namespace/service name" for a slice that has the service name label.
+func endpointSliceServiceIndexFunc(obj interface{}) ([]string, error) {
+	slice, ok := obj.(*discovery.EndpointSlice)
+	if !ok {
+		return nil, nil
+	}
+	name, ok := slice.Labels[discovery.LabelServiceName]
+	if !ok {
+		return nil, nil
+	}
+	return []string{slice.Namespace + "/" + name}, nil
+}
+
+// endpointSlicesForService returns the slices of the Service that this controller manages.
+func (c *Controller) endpointSlicesForService(namespace, name string) ([]*discovery.EndpointSlice, error) {
+	managedBy := c.reconciler.GetControllerName()
+	if c.endpointSliceIndexer != nil {
+		if objs, err := c.endpointSliceIndexer.ByIndex(endpointSliceServiceIndex, namespace+"/"+name); err == nil {
+			slices := make([]*discovery.EndpointSlice, 0, len(objs))
+			for _, obj := range objs {
+				if slice, ok := obj.(*discovery.EndpointSlice); ok && slice.Labels[discovery.LabelManagedBy] == managedBy {
+					slices = append(slices, slice)
+				}
+			}
+			return slices, nil
+		}
+	}
+	selector := labels.Set(map[string]string{
+		discovery.LabelServiceName: name,
+		discovery.LabelManagedBy:   managedBy,
+	}).AsSelectorPreValidated()
+	return c.endpointSliceLister.EndpointSlices(namespace).List(selector)
 }
