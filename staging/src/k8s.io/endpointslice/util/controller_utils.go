@@ -122,7 +122,12 @@ func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectio
 			key.Labels, key.Namespace, err)
 	}
 
-	services, err := getServicesForPod(serviceLister, key.Namespace, newLabels)
+	allServices, err := serviceLister.Services(key.Namespace).List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+
+	services, err := getServicesForPod(allServices, newLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +140,7 @@ func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectio
 				key.OldLabels, key.Namespace, err)
 		}
 
-		oldServices, err := getServicesForPod(serviceLister, key.Namespace, oldLabels)
+		oldServices, err := getServicesForPod(allServices, oldLabels)
 		if err != nil {
 			return nil, err
 		}
@@ -146,13 +151,8 @@ func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectio
 	return services, nil
 }
 
-// getServicesForPod returns a set of services matching the given pod's namespace and labels (via service selector).
-func getServicesForPod(serviceLister v1listers.ServiceLister, namespace string, podLabels labels.Set) (sets.Set[string], error) {
-	services, err := serviceLister.Services(namespace).List(labels.Everything())
-	if err != nil {
-		return nil, err
-	}
-
+// getServicesForPod returns a set of services, from the given services of the pod's namespace, matching the given pod labels (via service selector).
+func getServicesForPod(services []*v1.Service, podLabels labels.Set) (sets.Set[string], error) {
 	set := sets.Set[string]{}
 	for _, service := range services {
 		if service.Spec.Selector == nil {
