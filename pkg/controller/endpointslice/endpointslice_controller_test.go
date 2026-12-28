@@ -65,6 +65,28 @@ type endpointSliceController struct {
 	serviceStore       cache.Store
 }
 
+// indexedServiceStore keeps the selector index in step when a test writes Services straight to the store,
+// which the informer's event handlers would otherwise do.
+type indexedServiceStore struct {
+	cache.Store
+	index *serviceSelectorIndex
+}
+
+func (s *indexedServiceStore) Add(obj interface{}) error {
+	s.index.setFromObject(obj)
+	return s.Store.Add(obj)
+}
+
+func (s *indexedServiceStore) Update(obj interface{}) error {
+	s.index.setFromObject(obj)
+	return s.Store.Update(obj)
+}
+
+func (s *indexedServiceStore) Delete(obj interface{}) error {
+	s.index.removeFromObject(obj)
+	return s.Store.Delete(obj)
+}
+
 func newController(t testing.TB, nodeNames []string, batchPeriod time.Duration) (*fake.Clientset, *endpointSliceController) {
 	client := fake.NewSimpleClientset()
 
@@ -129,7 +151,7 @@ func newController(t testing.TB, nodeNames []string, batchPeriod time.Duration) 
 		informerFactory.Discovery().V1().EndpointSlices().Informer().GetStore(),
 		informerFactory.Core().V1().Nodes().Informer().GetStore(),
 		informerFactory.Core().V1().Pods().Informer().GetStore(),
-		informerFactory.Core().V1().Services().Informer().GetStore(),
+		&indexedServiceStore{informerFactory.Core().V1().Services().Informer().GetStore(), esController.serviceSelectors},
 	}
 }
 

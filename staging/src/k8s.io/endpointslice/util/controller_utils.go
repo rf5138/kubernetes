@@ -116,18 +116,26 @@ func GetPodUpdateProjectionKey(oldObj, newObj any) (PodProjectionKey, bool) {
 
 // GetServicesToUpdate returns the keys of the services whose endpoints may be affected by the pod event behind key.
 func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectionKey) (sets.Set[string], error) {
+	allServices, err := serviceLister.Services(key.Namespace).List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+
+	return GetServicesToUpdateWithMatcher(key, func(podLabels labels.Set) (sets.Set[string], error) {
+		return getServicesForPod(allServices, podLabels)
+	})
+}
+
+// GetServicesToUpdateWithMatcher is GetServicesToUpdate with the lookup of the services that select a set of pod
+// labels in the key's namespace supplied by the caller.
+func GetServicesToUpdateWithMatcher(key PodProjectionKey, servicesForLabels func(podLabels labels.Set) (sets.Set[string], error)) (sets.Set[string], error) {
 	newLabels, err := labels.ConvertValidatedSelectorToLabelsMap(key.Labels)
 	if err != nil {
 		return nil, fmt.Errorf("invalid new labels %q in pod projection key for namespace %q: %w",
 			key.Labels, key.Namespace, err)
 	}
 
-	allServices, err := serviceLister.Services(key.Namespace).List(labels.Everything())
-	if err != nil {
-		return nil, err
-	}
-
-	services, err := getServicesForPod(allServices, newLabels)
+	services, err := servicesForLabels(newLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +148,7 @@ func GetServicesToUpdate(serviceLister v1listers.ServiceLister, key PodProjectio
 				key.OldLabels, key.Namespace, err)
 		}
 
-		oldServices, err := getServicesForPod(allServices, oldLabels)
+		oldServices, err := servicesForLabels(oldLabels)
 		if err != nil {
 			return nil, err
 		}

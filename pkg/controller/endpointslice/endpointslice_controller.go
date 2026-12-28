@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	discoveryinformers "k8s.io/client-go/informers/discovery/v1"
@@ -131,12 +132,21 @@ func NewController(ctx context.Context, podInformer coreinformers.PodInformer,
 		workerLoopPeriod: time.Second,
 	}
 
+	c.serviceSelectors = newServiceSelectorIndex()
+
 	_, _ = serviceInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: c.onServiceUpdate,
+		AddFunc: func(obj interface{}) {
+			c.serviceSelectors.setFromObject(obj)
+			c.onServiceUpdate(obj)
+		},
 		UpdateFunc: func(old, cur interface{}) {
+			c.serviceSelectors.setFromObject(cur)
 			c.onServiceUpdate(cur)
 		},
-		DeleteFunc: c.onServiceDelete,
+		DeleteFunc: func(obj interface{}) {
+			c.serviceSelectors.removeFromObject(obj)
+			c.onServiceDelete(obj)
+		},
 	}, cache.HandlerOptions{Logger: &logger})
 	c.serviceLister = serviceInformer.Lister()
 	c.servicesSynced = serviceInformer.Informer().HasSynced
@@ -231,6 +241,8 @@ type Controller struct {
 	podLister corelisters.PodLister
 	// podIndexer is the pod informer's indexer, used for the label pair index.
 	podIndexer cache.Indexer
+	// serviceSelectors finds the Services that select a pod without listing the namespace's Services.
+	serviceSelectors *serviceSelectorIndex
 	// podLabelPairs counts pods per label pair; it only picks which index bucket to read.
 	podLabelPairs podLabelPairCounts
 	// podsSynced returns true if the pod shared informer has been synced at least once.
@@ -517,7 +529,9 @@ func (c *Controller) syncPod(logger klog.Logger, key endpointsliceutil.PodProjec
 		logger.V(4).Info("Finished syncing pod", "PodProjectionKey", key, "elapsedTime", time.Since(startTime))
 	}()
 
-	servicesToUpdate, err := endpointsliceutil.GetServicesToUpdate(c.serviceLister, key)
+	servicesToUpdate, err := endpointsliceutil.GetServicesToUpdateWithMatcher(key, func(podLabels labels.Set) (sets.Set[string], error) {
+		return c.serviceSelectors.servicesFor(key.Namespace, podLabels), nil
+	})
 	if err != nil {
 		return err
 	}
